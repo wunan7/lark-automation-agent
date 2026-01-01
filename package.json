@@ -1,0 +1,18 @@
+{
+  "name": "lark_automation",
+  "version": "1.0.0",
+  "description": "This project implements an AI agent that automatically searches for \"Weekly Report\" (周报) documents in your Lark/Feishu cloud drive, extracts their content, and uses a custom LLM (GPT-5.2) to generate a summary report suitable for a CEO.",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.56.0",
+    "express": "^5.2.1",
+    "openai": "^6.15.0"
+  }
+}
