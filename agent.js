@@ -1,6 +1,8 @@
 const express = require('express');
 const lark = require('@larksuiteoapi/node-sdk');
 const OpenAI = require('openai');
+const { SYSTEM_PROMPT, CEO_REPORT_USER_PROMPT } = require('./prompts');
+const { SEARCH_KEYWORDS, REPORT_TITLE } = require('./config');
 const app = express();
 const port = 3001;
 
@@ -88,28 +90,44 @@ async function runAgent(userAccessToken) {
             console.log(`[Agent] Failed to get user info (Auth Error): ${e.message}`);
         }
 
-        // 1. Search for "大观团队周报"
-        console.log("[Agent] Searching for '大观团队周报'...");
+        // 1. Search for documents based on keywords
+        console.log(`[Agent] Searching for documents with keywords: ${SEARCH_KEYWORDS.join(', ')}...`);
         
-        const searchResp = await userClient.request({
-            method: 'POST',
-            url: '/open-apis/drive/v1/files/search',
-            data: {
-                search_key: "大观团队周报" 
-            },
-            params: {},
-        }, lark.withUserAccessToken(userAccessToken));
+        let allFoundFiles = [];
+        const processedTokens = new Set();
 
-        if (searchResp.code !== 0) {
-            console.error(`[Agent] Search failed: ${JSON.stringify(searchResp)}`);
-            return;
+        // Helper function to add unique files
+        const addFiles = (files) => {
+            files.forEach(f => {
+                if (!processedTokens.has(f.token)) {
+                    processedTokens.add(f.token);
+                    allFoundFiles.push(f);
+                }
+            });
+        };
+
+        // Method A: Try Search API for each keyword
+        for (const keyword of SEARCH_KEYWORDS) {
+            console.log(`[Agent] Searching for '${keyword}'...`);
+            const searchResp = await userClient.request({
+                method: 'POST',
+                url: '/open-apis/drive/v1/files/search',
+                data: {
+                    search_key: keyword 
+                },
+                params: {},
+            }, lark.withUserAccessToken(userAccessToken));
+
+            if (searchResp.code === 0 && searchResp.data.files) {
+                addFiles(searchResp.data.files);
+            } else {
+                console.warn(`[Agent] Search for '${keyword}' failed or empty.`);
+            }
         }
-
-        let files = searchResp.data.files || [];
         
-        // Fallback: List root folder if search is empty
-        if (files.length === 0) {
-            console.log("[Agent] Search returned 0 results. Trying to list root folder files...");
+        // Method B: Fallback List Root if nothing found yet
+        if (allFoundFiles.length === 0) {
+            console.log("[Agent] Search API returned 0 results. Trying to list root folder files...");
             
             const listResp = await userClient.drive.file.list({
                 params: {
@@ -119,95 +137,113 @@ async function runAgent(userAccessToken) {
             
             if (listResp.code === 0 && listResp.data.files) {
                  console.log(`[Agent] List Root Success! Found ${listResp.data.files.length} files.`);
-                 // Filter for "大观团队周报"
-                 const rootFiles = listResp.data.files.filter(f => f.name.includes("大观团队周报"));
-                 console.log(`[Agent] Filtered ${rootFiles.length} files containing '大观团队周报' from root list.`);
-                 files = rootFiles;
+                 // Filter using ALL keywords
+                 const rootFiles = listResp.data.files.filter(f => 
+                    SEARCH_KEYWORDS.some(k => f.name.includes(k))
+                 );
+                 console.log(`[Agent] Filtered ${rootFiles.length} files matching keywords from root list.`);
+                 addFiles(rootFiles);
             } else {
                  console.error(`[Agent] List Root Failed: ${JSON.stringify(listResp)}`);
             }
         }
 
-        if (!files || files.length === 0) {
-            console.log("[Agent] No documents found named '大观团队周报'.");
+        if (allFoundFiles.length === 0) {
+            console.log("[Agent] No matching documents found.");
             return;
         }
 
-        // Only process the first matching file
-        const targetFile = files[0];
-        console.log(`\n[Agent] Found Target: ${targetFile.name} (${targetFile.token})`);
+        console.log(`[Agent] Found ${allFoundFiles.length} unique matching files.`);
         
-        // 2. Get Content
-        const contentResp = await userClient.docx.document.rawContent({
-            path: { document_id: targetFile.token }
-        }, lark.withUserAccessToken(userAccessToken));
-
-        if (contentResp.code !== 0) {
-            console.error(`[Agent] Failed to read content: ${JSON.stringify(contentResp)}`);
-            return;
-        }
-
-        const content = contentResp.data.content;
-        
-        // 3. Summarize with LLM
-        console.log("[Agent] Generating CEO summary...");
-        const summary = await summarizeWithLLM(content);
-        
-        console.log("\n" + "=".repeat(50));
-        console.log(`GENERATED CEO SUMMARY`);
-        console.log("=".repeat(50));
-        console.log(summary);
-        console.log("=".repeat(50) + "\n");
-
-        // 4. Create "ceo周报" and write summary
-        console.log("[Agent] Creating new document 'ceo周报'...");
+        // 2. Prepare the Report Document
+        console.log(`[Agent] Creating new document '${REPORT_TITLE}'...`);
+        let reportDocToken = "";
         try {
             const createResp = await userClient.docx.document.create({
                 data: {
                     folder_token: "", // Root
-                    title: "ceo周报"
+                    title: REPORT_TITLE
                 }
             }, lark.withUserAccessToken(userAccessToken));
 
             if (createResp.code === 0) {
                 const newDoc = createResp.data.document;
-                console.log(`[Agent] Created 'ceo周报' (Token: ${newDoc.document_id}). Writing content...`);
-
-                // Write summary to the new document
-                // We need to construct blocks. For simplicity, we put the whole summary in one text block
-                // or split by newlines if needed. Let's do simple text block.
-                const blocks = [{
-                    block_type: 2, // Text
-                    text: {
-                        elements: [{
-                            text_run: {
-                                content: summary
-                            }
-                        }]
-                    }
-                }];
-
-                const writeResp = await userClient.request({
-                    method: 'POST',
-                    url: `/open-apis/docx/v1/documents/${newDoc.document_id}/blocks/${newDoc.document_id}/children`,
-                    data: {
-                        children: blocks
-                    },
-                    params: {},
-                }, lark.withUserAccessToken(userAccessToken));
-
-                if (writeResp.code === 0) {
-                    console.log("[Agent] Successfully wrote summary to 'ceo周报'!");
-                } else {
-                    console.error(`[Agent] Failed to write content: ${JSON.stringify(writeResp)}`);
-                }
-
+                reportDocToken = newDoc.document_id;
+                console.log(`[Agent] Created '${REPORT_TITLE}' (Token: ${reportDocToken}).`);
             } else {
-                console.error(`[Agent] Failed to create 'ceo周报': ${JSON.stringify(createResp)}`);
+                console.error(`[Agent] Failed to create report doc: ${JSON.stringify(createResp)}`);
+                return;
             }
         } catch (e) {
-            console.error(`[Agent] Write Exception: ${e.message}`);
+             console.error(`[Agent] Create Doc Exception: ${e.message}`);
+             return;
         }
+
+        // 3. Process each file and append summary
+        for (const file of allFoundFiles) {
+            // Filter for docx only (or try doc if you want, but rawContent needs docx)
+            if (file.type !== 'docx') {
+                console.log(`[Agent] Skipping ${file.name} (Type: ${file.type}) - Only docx supported for now.`);
+                continue;
+            }
+
+            console.log(`\n[Agent] Processing: ${file.name} (${file.token})`);
+            
+            // Get Content
+            const contentResp = await userClient.docx.document.rawContent({
+                path: { document_id: file.token }
+            }, lark.withUserAccessToken(userAccessToken));
+
+            if (contentResp.code !== 0) {
+                console.error(`[Agent] Failed to read content: ${JSON.stringify(contentResp)}`);
+                continue;
+            }
+
+            const content = contentResp.data.content;
+            
+            // Summarize
+            console.log("[Agent] Generating summary...");
+            const summary = await summarizeWithLLM(content);
+            
+            // Append to Report Doc
+            console.log(`[Agent] Writing summary for '${file.name}' to report...`);
+            
+            const blocks = [
+                {
+                    block_type: 3, // Heading 1
+                    heading1: {
+                        elements: [{ text_run: { content: `Summary: ${file.name}` } }]
+                    }
+                },
+                {
+                    block_type: 2, // Text
+                    text: {
+                        elements: [{ text_run: { content: summary } }]
+                    }
+                },
+                {
+                    block_type: 2, // Text (Dividerish)
+                    text: {
+                         elements: [{ text_run: { content: "----------------------------------------" } }]
+                    }
+                }
+            ];
+
+            const writeResp = await userClient.request({
+                method: 'POST',
+                url: `/open-apis/docx/v1/documents/${reportDocToken}/blocks/${reportDocToken}/children`,
+                data: {
+                    children: blocks
+                },
+                params: {},
+            }, lark.withUserAccessToken(userAccessToken));
+             
+            if (writeResp.code !== 0) {
+                 console.error(`[Agent] Failed to write block: ${JSON.stringify(writeResp)}`);
+            }
+        }
+        
+        console.log("\n[Agent] All tasks completed!");
 
 
     } catch (e) {
@@ -217,21 +253,11 @@ async function runAgent(userAccessToken) {
 
 async function summarizeWithLLM(content) {
     try {
-        const prompt = `
-        请阅读以下周报内容，并为我总结一份向公司CEO汇报的总结性周报。
-        总结应包含以下几部分内容：
-        1. 关键信息
-        2. 决策事项
-        3. 详细内容
-        4. 下一步计划
-
-        周报内容：
-        ${content}
-        `;
+        const prompt = CEO_REPORT_USER_PROMPT(content);
 
         const completion = await openai.chat.completions.create({
             messages: [
-                { role: "system", content: "你是一个专业的商业助手，擅长总结汇报。" },
+                { role: "system", content: SYSTEM_PROMPT },
                 { role: "user", content: prompt }
             ],
             model: "gpt-5.2",
