@@ -12,7 +12,9 @@
   "type": "commonjs",
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.56.0",
+    "axios": "^1.13.2",
     "express": "^5.2.1",
-    "openai": "^6.15.0"
+    "openai": "^6.15.0",
+    "vectordb": "^0.21.2"
   }
 }
